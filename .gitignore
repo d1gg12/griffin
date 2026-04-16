@@ -3,7 +3,10 @@
 
 # Track project files
 !.gitignore
+!LICENSE
+!README.md
 !CLAUDE.md
+!requirements.txt
 !task_manager/
 !task_manager/**
 
