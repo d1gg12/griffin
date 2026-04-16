@@ -1,0 +1,14 @@
+# Ignore everything by default
+*
+
+# Track project files
+!.gitignore
+!CLAUDE.md
+!task_manager/
+!task_manager/**
+
+# Ignore generated/runtime files within task_manager
+task_manager/__pycache__/
+task_manager/*.db
+task_manager/*.db-wal
+task_manager/*.db-shm
