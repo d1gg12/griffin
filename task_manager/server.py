@@ -13,11 +13,90 @@ from urllib.parse import urlparse, unquote
 import asyncio
 import sys
 
+IS_WINDOWS = sys.platform == "win32"
+
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tasks.db")
 HTTP_PORT = 9753
 WS_PORT = 9754
 
 BUFFER_MAX = 50 * 1024  # 50KB rolling buffer for PTY output replay
+
+
+if not IS_WINDOWS:
+    import pty as pty_mod
+    import shlex
+    import select
+    import fcntl
+    import struct
+    import termios
+    import signal
+
+    class UnixPtyProcess:
+        """PTY wrapper for macOS/Linux, compatible with winpty.PtyProcess interface."""
+
+        def __init__(self, pid, fd):
+            self._pid = pid
+            self._fd = fd
+            self._alive = True
+
+        @classmethod
+        def spawn(cls, cmd, cwd=None, dimensions=(30, 120)):
+            rows, cols = dimensions
+            pid, fd = pty_mod.fork()
+            if pid == 0:
+                # Child process
+                if cwd:
+                    os.chdir(cwd)
+                winsize = struct.pack("HHHH", rows, cols, 0, 0)
+                fcntl.ioctl(0, termios.TIOCSWINSZ, winsize)
+                args = shlex.split(cmd) if isinstance(cmd, str) else cmd
+                os.execvp(args[0], args)
+            else:
+                # Parent process
+                winsize = struct.pack("HHHH", rows, cols, 0, 0)
+                try:
+                    fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+                except Exception:
+                    pass
+                return cls(pid, fd)
+
+        @property
+        def pid(self):
+            return self._pid
+
+        def isalive(self):
+            if not self._alive:
+                return False
+            try:
+                result, _ = os.waitpid(self._pid, os.WNOHANG)
+                if result != 0:
+                    self._alive = False
+                    return False
+            except ChildProcessError:
+                self._alive = False
+                return False
+            return True
+
+        def read(self, size=4096):
+            try:
+                ready, _, _ = select.select([self._fd], [], [], 0.1)
+                if ready:
+                    data = os.read(self._fd, size)
+                    if not data:
+                        raise EOFError
+                    return data
+                return b""
+            except OSError:
+                raise EOFError
+
+        def write(self, data):
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            os.write(self._fd, data)
+
+        def setwinsize(self, rows, cols):
+            winsize = struct.pack("HHHH", rows, cols, 0, 0)
+            fcntl.ioctl(self._fd, termios.TIOCSWINSZ, winsize)
 
 
 def get_db():
@@ -455,12 +534,17 @@ async def run_ws_server():
             await asyncio.sleep(3600)
         return
 
-    try:
-        import winpty
-        HAS_WINPTY = True
-    except ImportError:
-        HAS_WINPTY = False
-        print("[WARN] pywinpty not installed, terminal will use subprocess fallback")
+    HAS_PTY = False
+    if IS_WINDOWS:
+        try:
+            import winpty
+            HAS_PTY = True
+            print("[PTY] Using pywinpty (Windows)")
+        except ImportError:
+            print("[WARN] pywinpty not installed, terminal feature disabled")
+    else:
+        HAS_PTY = True
+        print("[PTY] Using native pty (Unix)")
 
     # Startup cleanup: mark all sessions as inactive
     conn = get_db()
@@ -517,7 +601,10 @@ async def run_ws_server():
 
     def spawn_pty(session_id, cmd, cwd, rows, cols):
         """Spawn a new PTY, register it, and start the background reader."""
-        pty_process = winpty.PtyProcess.spawn(cmd, cwd=cwd, dimensions=(rows, cols))
+        if IS_WINDOWS:
+            pty_process = winpty.PtyProcess.spawn(cmd, cwd=cwd, dimensions=(rows, cols))
+        else:
+            pty_process = UnixPtyProcess.spawn(cmd, cwd=cwd, dimensions=(rows, cols))
         entry = {
             "pty": pty_process,
             "subscribers": set(),
@@ -548,8 +635,8 @@ async def run_ws_server():
                 task_title = row["title"]
             db.close()
 
-        if not HAS_WINPTY:
-            await websocket.send("\r\nPTY not available. Install pywinpty for full terminal support.\r\n")
+        if not HAS_PTY:
+            await websocket.send("\r\nPTY not available. Install pywinpty (Windows) for terminal support.\r\n")
             return
 
         # === Three paths: new / reconnect live / resume dead ===
